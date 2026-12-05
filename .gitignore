@@ -1,0 +1,5 @@
+# Only the program itself is shared on GitHub. The database, backups,
+# settings, logs, reports and tokens stay on each computer.
+*
+!.gitignore
+!ActivityTracker.py

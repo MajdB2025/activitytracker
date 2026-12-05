@@ -29,8 +29,22 @@ RUN
 
 PRIVACY
   Everything — window titles, your notes, the search index — stays in
-  activity.db next to this file. Nothing is sent to the internet by this
-  tool. Delete activity.db any time to wipe all data.
+  activity.db next to this file. Nothing from it is ever sent to the
+  internet. The only network request this tool makes is to GitHub, to see
+  whether a newer version of this file exists (tray menu: "Check for
+  updates…", plus a quiet check every few hours). Delete activity.db any
+  time to wipe all data.
+
+UPDATES
+  Tray menu -> "Check for updates…". If a newer version is on GitHub, you
+  are asked whether to install it; the old file is kept in
+  backups\\app-versions\\ and the tracker restarts itself 30 seconds later.
+  If the GitHub repository is private, put a read-only access token in a
+  file called github_token.txt next to this file.
+
+  For whoever publishes updates: raise APP_VERSION below (e.g. 1.1.0 ->
+  1.1.1) before every push — computers only update when the version on
+  GitHub is higher than their own.
 
 Every line of this file is plain, readable Python — nothing hidden or
 compiled. Open it in Notepad if you want to see exactly what it does.
@@ -40,6 +54,10 @@ import importlib.util
 import os
 import subprocess
 import sys
+
+# Raise this before every push to GitHub: other computers install an update
+# only when the APP_VERSION in the file on GitHub is higher than their own.
+APP_VERSION = "1.1.0"
 
 _REQUIRED = {
     "win32gui": "pywin32", "psutil": "psutil", "pystray": "pystray", "PIL": "Pillow",
@@ -79,7 +97,7 @@ def _relaunch_silently():
     pythonw_path = os.path.join(exe_dir, "pythonw.exe")
     if not os.path.exists(pythonw_path):
         return False
-    subprocess.Popen([pythonw_path, os.path.abspath(__file__)], close_fds=True)
+    subprocess.Popen([pythonw_path, os.path.abspath(__file__), *sys.argv[1:]], close_fds=True)
     return True
 
 
@@ -106,6 +124,8 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, time as dtime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
+import urllib.error
+import urllib.request
 
 # ── Third-party (installed automatically above on first run) ────────────────
 import openpyxl
@@ -6180,7 +6200,200 @@ def _set_autostart(enabled: bool):
     shortcut.Save()
 
 
+# ── Self-update from GitHub ──────────────────────────────────────────────────
+# Only ActivityTracker.py is ever downloaded; activity.db, settings and
+# backups are never touched or uploaded.
+
+UPDATE_REPO = "MajdB2025/activitytracker"
+UPDATE_BRANCH = "main"
+UPDATE_FILE = "ActivityTracker.py"
+UPDATE_RESTART_DELAY_SEC = 30
+UPDATE_FIRST_CHECK_DELAY_SEC = 60          # quiet background check after start…
+UPDATE_CHECK_INTERVAL_SEC = 6 * 3600       # …and every 6 hours after that
+UPDATE_TOKEN_PATH = os.path.join(BASE_DIR, "github_token.txt")
+APP_VERSIONS_DIR = os.path.join(BACKUP_DIR, "app-versions")
+
+_VERSION_RE = re.compile(rb'^APP_VERSION\s*=\s*["\']([^"\']+)["\']', re.M)
+_update_state = {"available": None, "busy": False, "notified": None}
+
+_MB_YESNO = 0x04
+_MB_ICONWARNING = 0x30
+_MB_ICONQUESTION = 0x20
+_MB_ICONINFORMATION = 0x40
+_MB_SETFOREGROUND = 0x10000
+_MB_TOPMOST = 0x40000
+_IDYES = 6
+
+
+def _message_box(text: str, flags: int = _MB_ICONINFORMATION) -> int:
+    """A plain Windows dialog, safe to show from any thread."""
+    return ctypes.windll.user32.MessageBoxW(
+        None, text, "Activity Tracker", flags | _MB_TOPMOST | _MB_SETFOREGROUND)
+
+
+def _parse_version(v: str) -> tuple:
+    return tuple(int(x) for x in re.findall(r"\d+", v))
+
+
+def _read_update_token() -> str:
+    token = os.environ.get("ACTIVITY_TRACKER_GITHUB_TOKEN", "").strip()
+    if token:
+        return token
+    try:
+        with open(UPDATE_TOKEN_PATH, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _fetch_latest_source() -> bytes:
+    # The contents API (not raw.githubusercontent.com) so a fresh push is seen
+    # at once rather than after the CDN cache expires, and so a token works
+    # for a private repository.
+    url = f"https://api.github.com/repos/{UPDATE_REPO}/contents/{UPDATE_FILE}?ref={UPDATE_BRANCH}"
+    headers = {
+        "Accept": "application/vnd.github.raw",
+        "User-Agent": "ActivityTracker-Updater",
+        "Cache-Control": "no-cache",
+    }
+    token = _read_update_token()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403, 404):
+            hint = ("the access token in github_token.txt was refused" if token else
+                    "if the repository is private, put a read-only access token in "
+                    "github_token.txt next to ActivityTracker.py")
+            raise RuntimeError(f"GitHub answered HTTP {e.code} — {hint}.") from e
+        raise RuntimeError(f"GitHub answered HTTP {e.code}.") from e
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Could not reach GitHub ({e.reason}). Check the internet connection.") from e
+
+
+def check_for_update():
+    """Returns (version_on_github, new_source_or_None). The source is only
+    returned when GitHub has a higher APP_VERSION than this file."""
+    src = _fetch_latest_source()
+    m = _VERSION_RE.search(src)
+    if not m:
+        raise RuntimeError("The file on GitHub has no APP_VERSION line, so it was not installed.")
+    remote = m.group(1).decode("ascii", "replace")
+    if _parse_version(remote) > _parse_version(APP_VERSION):
+        return remote, src
+    return remote, None
+
+
+def _install_update(src: bytes, new_version: str) -> str:
+    """Checks the download is complete, valid Python, keeps a copy of the
+    running file, then swaps the new one in. Returns the backup path."""
+    compile(src, UPDATE_FILE, "exec")     # raises on a truncated/broken download
+    target = os.path.abspath(__file__)
+    os.makedirs(APP_VERSIONS_DIR, exist_ok=True)
+    backup = os.path.join(
+        APP_VERSIONS_DIR,
+        f"ActivityTracker-v{APP_VERSION}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.py")
+    shutil.copy2(target, backup)
+    tmp = target + ".new"
+    with open(tmp, "wb") as f:
+        f.write(src)
+    os.replace(tmp, target)
+    log_event(f"Updated ActivityTracker.py v{APP_VERSION} -> v{new_version} (old copy: {backup})")
+    return backup
+
+
+def _relaunch_self():
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    exe = pythonw if os.path.exists(pythonw) else sys.executable
+    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen([exe, os.path.abspath(__file__), "--restarted"],
+                     cwd=BASE_DIR, close_fds=True, creationflags=flags)
+
+
+def _update_menu_text(item) -> str:
+    if _update_state["available"]:
+        return f"⬆ Install update v{_update_state['available']}…"
+    return "Check for updates…"
+
+
+def _user_check_for_update(tracker, icon, request_restart):
+    """Tray "Check for updates…": asks before installing, then restarts the
+    tracker UPDATE_RESTART_DELAY_SEC seconds later."""
+    if _update_state["busy"]:
+        return
+    _update_state["busy"] = True
+    try:
+        tracker.last_status = "Checking for updates…"
+        try:
+            remote, src = check_for_update()
+        except Exception as e:
+            log_event(f"Update check failed: {e}")
+            tracker.last_status = "Update check failed"
+            _message_box(f"Could not check for updates.\n\n{e}", _MB_ICONWARNING)
+            return
+        if src is None:
+            _update_state["available"] = None
+            icon.update_menu()
+            tracker.last_status = f"Up to date (v{APP_VERSION})"
+            _message_box(f"You already have the latest version (v{APP_VERSION}).")
+            return
+        _update_state["available"] = remote
+        icon.update_menu()
+        answer = _message_box(
+            f"A new version is available.\n\n"
+            f"Installed:  v{APP_VERSION}\nNew:          v{remote}\n\n"
+            f"Install it now? Your data is not affected. The tracker will restart "
+            f"by itself {UPDATE_RESTART_DELAY_SEC} seconds after installing.",
+            _MB_YESNO | _MB_ICONQUESTION)
+        if answer != _IDYES:
+            tracker.last_status = f"Update v{remote} available"
+            return
+        try:
+            _install_update(src, remote)
+        except Exception as e:
+            log_event(f"Update install failed: {e}")
+            tracker.last_status = "Update install failed"
+            _message_box(f"The update could not be installed; nothing was changed.\n\n{e}",
+                         _MB_ICONWARNING)
+            return
+    finally:
+        _update_state["busy"] = False
+
+    try:
+        icon.notify(f"Version {remote} installed. The tracker restarts in "
+                    f"{UPDATE_RESTART_DELAY_SEC} seconds.", "Activity Tracker update")
+    except Exception:
+        pass
+    for left in range(UPDATE_RESTART_DELAY_SEC, 0, -1):
+        tracker.last_status = f"Updated to v{remote} — restarting in {left}s"
+        time.sleep(1)
+    request_restart()
+
+
+def _background_update_checker(tracker, icon):
+    """Quietly looks for a new version; only changes the menu text and shows
+    one tray notification per new version. Never installs on its own."""
+    time.sleep(UPDATE_FIRST_CHECK_DELAY_SEC)
+    while tracker.running:
+        if not _update_state["busy"]:
+            try:
+                remote, src = check_for_update()
+                _update_state["available"] = remote if src is not None else None
+                icon.update_menu()
+                if src is not None and _update_state["notified"] != remote:
+                    _update_state["notified"] = remote
+                    icon.notify(f"Version {remote} is available. Right-click the tray icon → "
+                                f"Install update.", "Activity Tracker update")
+            except Exception as e:
+                log_event(f"Background update check failed: {e}")
+        time.sleep(UPDATE_CHECK_INTERVAL_SEC)
+
+
 def main():
+    if "--restarted" in sys.argv:
+        time.sleep(3)   # let the previous copy finish exiting and free its port
     tracker = Tracker()
     t = threading.Thread(target=tracker.loop, daemon=True)
     t.start()
@@ -6249,6 +6462,17 @@ def main():
         tracker.running = False
         icon.stop()
 
+    restart = {"requested": False}
+
+    def request_restart():
+        log_event("Restarting after update…")
+        restart["requested"] = True
+        on_quit(icon, None)
+
+    def on_check_update(icon, item):
+        threading.Thread(target=_user_check_for_update,
+                         args=(tracker, icon, request_restart), daemon=True).start()
+
     icon = pystray.Icon(
         "activity-tracker",
         _make_icon_image(),
@@ -6271,6 +6495,9 @@ def main():
             pystray.MenuItem("💾 Backup Now", on_backup_now),
             pystray.MenuItem("Open Data Folder", on_folder),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem(_update_menu_text, on_check_update),
+            pystray.MenuItem(f"Version {APP_VERSION}", None, enabled=False),
+            pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", on_quit),
         ),
     )
@@ -6284,10 +6511,13 @@ def main():
             time.sleep(3)
 
     threading.Thread(target=_tooltip_updater, daemon=True).start()
+    threading.Thread(target=_background_update_checker, args=(tracker, icon), daemon=True).start()
     # Saves right-clicking the tray icon after every restart or new version.
     if _settings.get("open_dashboard_on_start", True):
         _open_dashboard(tracker)
     icon.run()
+    if restart["requested"]:
+        _relaunch_self()
 
 
 if __name__ == "__main__":
