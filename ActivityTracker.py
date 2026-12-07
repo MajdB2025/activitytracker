@@ -57,7 +57,7 @@ import sys
 
 # Raise this before every push to GitHub: other computers install an update
 # only when the APP_VERSION in the file on GitHub is higher than their own.
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 _REQUIRED = {
     "win32gui": "pywin32", "psutil": "psutil", "pystray": "pystray", "PIL": "Pillow",
@@ -347,6 +347,10 @@ def get_conn() -> sqlite3.Connection:
             conn.execute("ALTER TABLE sticky_notes ADD COLUMN title TEXT NOT NULL DEFAULT ''")
         if "box_id" not in sticky_cols:
             conn.execute("ALTER TABLE sticky_notes ADD COLUMN box_id INTEGER")
+        # Optional color per box (NULL = the default dashboard look).
+        box_cols = [r[1] for r in conn.execute("PRAGMA table_info(note_boxes)").fetchall()]
+        if "color" not in box_cols:
+            conn.execute("ALTER TABLE note_boxes ADD COLUMN color TEXT")
 
         # Work log: freeform-category output tracking (e.g. "Invoice", "Statement")
         # so time-by-day/week/month volume can be charted. `category` is stored
@@ -1375,11 +1379,24 @@ def search_sticky_notes(conn, query_text: str, limit: int = 50) -> list:
 
 def list_note_boxes(conn) -> list:
     rows = conn.execute(
-        "SELECT b.id, b.title, COUNT(s.id) FROM note_boxes b "
+        "SELECT b.id, b.title, b.color, COUNT(s.id) FROM note_boxes b "
         "LEFT JOIN sticky_notes s ON s.box_id = b.id "
         "GROUP BY b.id ORDER BY b.sort_order ASC, b.id ASC"
     ).fetchall()
-    return [{"id": id_, "title": title, "count": count} for id_, title, count in rows]
+    return [{"id": id_, "title": title, "color": color, "count": count}
+            for id_, title, color, count in rows]
+
+
+def set_note_box_color(conn, box_id: int, color):
+    """color is '#rrggbb', or empty/None to go back to the default look."""
+    color = (color or "").strip() or None
+    if color is not None and not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+        raise ValueError("color must look like #rrggbb")
+    conn.execute(
+        "UPDATE note_boxes SET color=?, updated_at=? WHERE id=?",
+        (color, int(time.time()), box_id),
+    )
+    conn.commit()
 
 
 def _clean_box_title(title) -> str:
@@ -2214,6 +2231,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True})
                 return
 
+            if parsed.path == "/api/box_color":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                conn = get_conn()
+                set_note_box_color(conn, int(body["id"]), body.get("color"))
+                self._send_json({"ok": True})
+                return
+
             if parsed.path == "/api/box_delete":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length) or b"{}")
@@ -2539,6 +2564,17 @@ mark{background:#e3b34155;color:var(--fg);border-radius:2px}
 .bt-preview li.more{color:var(--muted);font-style:italic}
 .box-strip.big .box-new{flex-direction:column;align-items:stretch;justify-content:center;gap:10px;min-height:170px;padding:18px 20px;border:1px dashed var(--border);border-radius:12px}
 .box-strip.big .box-new input{width:auto}
+.box-tile.big{position:relative}
+.box-tile.colored{border-color:var(--box-color);background:color-mix(in srgb,var(--box-color) 16%,var(--surface2))}
+.box-tile.colored:hover{border-color:var(--box-color);box-shadow:0 0 0 1px var(--box-color) inset}
+.box-tile.colored .bt-title{color:color-mix(in srgb,var(--box-color) 55%,var(--fg))}
+.box-tile.big.colored{border-top:4px solid var(--box-color)}
+.bt-color{position:absolute;top:10px;right:10px;display:flex;align-items:center;gap:4px;opacity:.55;transition:opacity .15s}
+.box-tile:hover .bt-color{opacity:1}
+.bt-color input[type=color]{width:26px;height:26px;padding:0;border:1px solid var(--border);border-radius:6px;background:none;cursor:pointer}
+.bt-color-reset{background:var(--surface);border:1px solid var(--border);color:var(--muted);border-radius:6px;width:26px;height:26px;cursor:pointer;font-size:13px;line-height:1}
+.bt-color-reset:hover{color:var(--fg)}
+.box-tile.big .bt-title{padding-right:66px}
 .box-new{display:flex;gap:6px;align-items:center}
 .box-new input{background:var(--surface2);border:1px solid var(--border);color:var(--fg);border-radius:6px;padding:7px 10px;font-size:12px;width:190px}
 .box-new input:focus{outline:none;border-color:var(--cyan)}
@@ -4224,9 +4260,20 @@ function boxTileHtml(b, current, big){
       ${notes.length ? '' : '<li class="more">Empty — drag notes here or open the box to add one</li>'}
     </ul>`;
   }
+  const colored = /^#[0-9a-fA-F]{6}$/.test(b.color || '');
+  // The picker lives on the home page tiles; clicks on it must not open the box.
+  const picker = big ? `
+      <div class="bt-color" onclick="event.stopPropagation()">
+        ${colored ? `<button class="bt-color-reset" title="Back to the default color"
+                       onclick="setBoxColor(${b.id}, '')">↺</button>` : ''}
+        <input type="color" title="Change this box's color" value="${colored ? b.color : '#58a6ff'}"
+               onchange="setBoxColor(${b.id}, this.value)">
+      </div>` : '';
   return `
-    <div class="box-tile${current ? ' current' : ''}${big ? ' big' : ''}" onclick="openBoxPage(${b.id})"
+    <div class="box-tile${current ? ' current' : ''}${big ? ' big' : ''}${colored ? ' colored' : ''}"
+         ${colored ? `style="--box-color:${b.color}"` : ''} onclick="openBoxPage(${b.id})"
          ondragover="onBoxDragOver(event)" ondragleave="onBoxDragLeave(event)" ondrop="onBoxDrop(event, ${b.id})">
+      ${picker}
       <div class="bt-title">📦 ${esc(b.title)}</div>
       <div class="bt-count">${b.count} note${b.count === 1 ? '' : 's'}</div>
       ${preview}
@@ -4264,6 +4311,13 @@ function renderBoxStrips(){
          <div class="box-strip">${boxes.map(b => boxTileHtml(b, false)).join('')}</div>`
       : '';
   }
+}
+
+async function setBoxColor(id, color){
+  await fetch('/api/box_color', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id, color}),
+  });
+  await loadBoxes();
 }
 
 async function createBox(){
